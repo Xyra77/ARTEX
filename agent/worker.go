@@ -490,7 +490,7 @@ func assembleWorkerSystem(staticPart, dynamicTail string, def DeferredInfo, spli
 	if !split {
 		return deferredSystem(staticPart+dynamicTail, def)
 	}
-	dyn := strings.TrimPrefix(dynamicTail+def.FindingGuidance+def.SkillIndex, "\n\n")
+	dyn := strings.TrimPrefix(dynamicTail+def.FindingGuidance+def.SkillIndex+def.DNSLogGuidance+def.SSRFVerificationGuidance, "\n\n")
 	if block := actool.RenderDeferredToolsBlock(def.GlobalNames); block != "" {
 		dyn += "\n\n" + block
 	}
@@ -531,16 +531,40 @@ func workerRunLimitsLine(ctx context.Context, maxDur time.Duration, maxTurns int
 // (planner's add_intent stores them as a numeric asset_ids array). nil on absence
 // or malformed payload.
 func intentAssetIDs(intent *db.Node) []int64 {
-	if intent == nil {
+	if intent == nil || len(intent.Payload) == 0 {
 		return nil
 	}
 	var p struct {
-		AssetIDs []int64 `json:"asset_ids"`
+		AssetIDs []json.RawMessage `json:"asset_ids"`
 	}
 	if err := json.Unmarshal(intent.Payload, &p); err != nil {
 		return nil
 	}
-	return p.AssetIDs
+	ids := make([]int64, 0, len(p.AssetIDs))
+	seen := make(map[int64]struct{}, len(p.AssetIDs))
+	for _, raw := range p.AssetIDs {
+		var id int64
+		if json.Unmarshal(raw, &id) != nil {
+			var text string
+			if json.Unmarshal(raw, &text) != nil {
+				continue
+			}
+			parsed, err := strconv.ParseInt(strings.TrimSpace(text), 10, 64)
+			if err != nil {
+				continue
+			}
+			id = parsed
+		}
+		if id <= 0 {
+			continue
+		}
+		if _, ok := seen[id]; ok {
+			continue
+		}
+		seen[id] = struct{}{}
+		ids = append(ids, id)
+	}
+	return ids
 }
 
 func renderIntentTask(intent *db.Node) string {
@@ -561,10 +585,13 @@ func renderWorkerGraphOverview(data map[string]any, env dataEnvelope) string {
 	// worker view. data is a fresh map dedicated to this worker, so deleting the key
 	// doesn't affect the planner.
 	delete(data, "coverage")
-	// Continuation candidates belong to planning; a worker receives the evidence
-	// directly referenced by its own intent below, independently of graph windows.
+	// Continuation candidates and planner-only stagnation/chain directives belong
+	// to planning; a worker receives the evidence directly referenced by its own
+	// intent below, independently of graph windows.
 	delete(data, "planning_continuations")
 	delete(data, "planning_continuations_error")
+	delete(data, "stagnation_warning")
+	delete(data, "unlocked_chains")
 	if digests, ok := data["cold_digests"].([]map[string]any); ok {
 		for _, digest := range digests {
 			if body, ok := digest["body"].(string); ok && len([]rune(body)) > 300 {
@@ -592,13 +619,19 @@ func writeIntentAutoScope(as *db.AssetStore, taskID int64, assets []*db.Asset, c
 	if as == nil || !coverageEnabled {
 		return
 	}
+	frontierAssetIDs := make([]int64, 0, len(assets))
 	for _, a := range assets {
 		if a == nil {
 			continue
 		}
-		_ = as.AddAutoScope(taskID, a.Type, a.Domain, a.URL, a.IP)
+		_ = as.AddAutoScope(taskID, a.Type, notSandboxProxy(taskID, a.Domain), notSandboxProxy(taskID, a.URL), notSandboxProxy(taskID, a.IP))
+		if a.ID > 0 {
+			frontierAssetIDs = append(frontierAssetIDs, a.ID)
+		}
 	}
-	_, _, _ = as.SeedFrontierSurfaces(taskID, assets)
+	if len(frontierAssetIDs) > 0 {
+		_, _, _ = as.SeedFrontierAssetsInDeclaredScope(taskID, frontierAssetIDs)
+	}
 }
 
 // Execute runs one intent. hooks (the per-task Guard) gates every tool call; may
@@ -624,7 +657,17 @@ func (w *Worker) ExecuteWithMessage(ctx context.Context, name string, taskID int
 
 func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.AssetStore, ts *db.ExplorationStore, intent *db.Node, hooks harness.HookRunner, emit func(db.Activity), enr EnrichTrigger, notifyFinding func(int64, string), requestID, message string) (harness.TerminalReason, WriteCounts, error) {
 	tsx := NewToolSet(ts, name)
+	if turboFromContext(ctx) && !gateConstantEnvExplicit() {
+		tsx.SetGateConstantStrict(false)
+	}
 	tsx.SetFindingRecorder(w.findingRecorder)
+	// record_coverage checks the traffic ids its evidence cites against the capture.
+	if c, ok := w.findingRecorder.(TrafficCaptureChecker); ok {
+		tsx.SetTrafficProofChecker(c.TrafficExists)
+	}
+	if c, ok := w.findingRecorder.(TaskTrafficCaptureChecker); ok {
+		tsx.SetTaskTrafficChecker(c.TrafficExistsForTask)
+	}
 	tsx.SetTriageClient(w.triage)
 	tsx.SetTaskID(taskID)
 	tsx.SetStatefulGuard(intercept.StatefulGuardFromContext(ctx))
@@ -656,7 +699,8 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 	ctx = WithFailLoopGuard(ctx)
 	gateTraffic := w.gateTraffic
 	ctx = WithGateConstantHooks(ctx, GateConstantHooks{
-		Traffic: gateTraffic,
+		Traffic:           gateTraffic,
+		DisableSweepAbort: turboFromContext(ctx) && !tsx.isGateConstantStrict(),
 		RecordGateConstant: func(gRec GateConstantRecord) (int64, error) {
 			return RecordGateConstantFact(ts, intent.ID, gRec)
 		},
@@ -728,6 +772,13 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 				// still writes, including for a task whose stored flag is off.
 				writeIntentAutoScope(as, taskID, assets, coverageEnabled)
 			}
+		}
+	}
+	if frontier := tsx.workerCoverageFrontierBlock(workerEnv); frontier != "" {
+		if strings.TrimSpace(overview) == "" {
+			overview = workerEnv.intro() + frontier
+		} else {
+			overview += frontier
 		}
 	}
 	dynamicTail += "\n\nStart executing the intent above: do only it, produce only facts, assets, findings, stop when done."
